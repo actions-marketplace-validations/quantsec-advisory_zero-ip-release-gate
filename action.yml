@@ -1,0 +1,81 @@
+﻿name: "QuantSec Zero-IP Firmware, SBOM & 2030 PQC Release Gate"
+author: "QuantSec Advisory (E-Comm Systems Inc.)"
+description: "Zero-binary-egress SHA-256, ELF/MCUboot/Safetensors & 2030 PQC CI gate for FDA 524B, EU CRA & DO-326A."
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  target_path:
+    description: "Compiled firmware, container rootfs, AI model (.safetensors/.onnx), or build directory"
+    required: true
+    default: "./build"
+  api_key:
+    description: "Optional QuantSec Vault/Sign API Key (unlocks Dual-HSM FIPS 204 ML-DSA signing & 4h KEV Auto-VEX)"
+    required: false
+    default: ""
+  product_sku:
+    description: "Product family identifier for Continuous Evidence Vault tracking"
+    required: false
+    default: "default-sku"
+
+outputs:
+  manifest_sha256:
+    description: "SHA-256 digest of the zero-IP build fingerprint"
+    value: ${{ steps.qsa_gate.outputs.manifest_sha256 }}
+  seal_status:
+    description: "UNSEALED_LOCAL or DUAL_HSM_SEALED"
+    value: ${{ steps.qsa_gate.outputs.seal_status }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run Zero-IP Collector & Optional Dual-HSM Cloud Gate
+      id: qsa_gate
+      shell: bash
+      env:
+        QSA_API_KEY: ${{ inputs.api_key }}
+        QSA_SKU: ${{ inputs.product_sku }}
+        QSA_TARGET: ${{ inputs.target_path }}
+      run: |
+        set -e
+        python3 "${{ github.action_path }}/qsa_collect_fingerprint.py" "$QSA_TARGET" -o qsa_fingerprint.json
+
+        SHA=$(python3 -c 'import json; d=json.load(open("qsa_fingerprint.json")); print(d.get("bundle_manifest_sha256","unknown"))')
+        CNT=$(python3 -c 'import json; d=json.load(open("qsa_fingerprint.json")); print(d.get("artifact_count",0))')
+        PQC=$(python3 -c 'import json; d=json.load(open("qsa_fingerprint.json")); print(d.get("pqc_2030_markers_present",False))')
+        echo "manifest_sha256=$SHA" >> "$GITHUB_OUTPUT"
+
+        {
+          echo "## 🛡️ QuantSec Zero-IP Release Gate"
+          echo "| Metric | Result |"
+          echo "| :--- | :--- |"
+          echo "| **Artifacts Fingerprinted (Zero Binary Egress)** | \`$CNT\` |"
+          echo "| **Release Bundle SHA-256** | \`$SHA\` |"
+          echo "| **NIST 2030 PQC Markers Detected** | \`$PQC\` |"
+        } >> "$GITHUB_STEP_SUMMARY"
+
+        if [ -n "$QSA_API_KEY" ]; then
+          HTTP_CODE=$(curl -sS -o qsa_seal_receipt.json -w "%{http_code}" \
+            -X POST "https://sign.quantseccloud.com/v1/ci-seal" \
+            -H "Authorization: Bearer $QSA_API_KEY" \
+            -H "Content-Type: application/json" \
+            -H "X-QuantSec-SKU: $QSA_SKU" \
+            --data-binary @qsa_fingerprint.json || echo "000")
+
+          if [ "$HTTP_CODE" = "200" ] || [ "$HTTP_CODE" = "201" ]; then
+            echo "seal_status=DUAL_HSM_SEALED" >> "$GITHUB_OUTPUT"
+            echo "| **Dual-HSM (ECDSA + FIPS 204 ML-DSA) Seal** | ✅ **SEALED & SYNCED TO VAULT** |" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "seal_status=AUTH_OR_ENDPOINT_PENDING" >> "$GITHUB_OUTPUT"
+            echo "::warning::QuantSec Cloud Seal returned HTTP $HTTP_CODE. Verify QSA_API_KEY at https://vault.quantseccloud.com"
+          fi
+        else
+          echo "seal_status=UNSEALED_LOCAL" >> "$GITHUB_OUTPUT"
+          {
+            echo "| **Cryptographic Release Seal** | ⚠️ **Local Mode Only (Unsealed)** |"
+            echo ""
+            echo "> **Upgrade to Continuous Regulatory Assurance:** Pass \`api_key: \${{ secrets.QSA_API_KEY }}\` to Dual-HSM sign releases (ECDSA + NIST FIPS 204 ML-DSA), maintain live CycloneDX 1.6 CBOMs, and automate 4-hour CISA KEV / ENISA EUVD VEX feeds for FDA §524B & EU CRA."
+            echo "> **[Activate Release Gate & Evidence Vault ($1,500/mo equiv) →](https://www.quantsecadvisory.com/monitoring/)**"
+          } >> "$GITHUB_STEP_SUMMARY"
+        fi
